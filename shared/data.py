@@ -1,122 +1,99 @@
-"""Synthetic *dialect* character corpus (distinct Markov transition grammars).
+"""Corpus preparation helpers: cleaning, de-duplication, stratified split, leakage check.
 
-Lives in ``shared`` so BOTH the API tier (to train) and the db/seed script import
-the same generating functions. Instead of downloading a real text corpus (a
-network + size cost that is unfriendly to free-tier builds), we synthesize
-character strings from a tiny, KNOWN family of grammars:
-
-    A string of class ``k`` is a walk over a first-order Markov chain whose
-    transition matrix is ``STAY * shift_by(SHIFTS[k]) + (1 - STAY) * uniform``.
-    Each chain prefers to advance the current character by a class-specific
-    cyclic offset (dialect-1 nudges a->b->c->d->a, dialect-2 skips two, ...).
-
-The transition matrices are **doubly stochastic**, so every class has the SAME
-uniform stationary (unigram) distribution over characters. The classes differ
-ONLY in their *transition* structure. This is the whole point: a model must
-learn character-to-character dependencies -- a bag-of-characters view is useless
--- so a randomly-initialised network sits near chance while a network that
-learned the language during pretraining transfers cleanly.
-
-Two tasks share the alphabet:
-  * **pretraining** (self-supervised): next-character language modelling over a
-    corpus drawn from all dialects -- the model learns each dialect's transitions,
-  * **fine-tuning** (supervised): classify a string by its dialect.
-
-Only dataset *parameters* (n_rows, seq_len, seed, ...) are persisted to Supabase;
-the strings are regenerated deterministically from the seed at train time.
+Everything here is deterministic given a seed and uses only numpy + stdlib, so the
+same functions run in the loader (training/prepare_data.py), in the tests, and are
+documented in the README.
 """
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+import hashlib
+import html
+import re
+from typing import Dict, List, Sequence
 
 import numpy as np
 
-# Vocabulary layout:
-#   0                  -> PAD (reserved, never a real character)
-#   1 .. len(ALPHABET) -> the character alphabet
-PAD = 0
-ALPHABET = "abcd"
-CHAR_TO_ID = {c: i + 1 for i, c in enumerate(ALPHABET)}
-ID_TO_CHAR = {i + 1: c for i, c in enumerate(ALPHABET)}
-VOCAB_SIZE = len(ALPHABET) + 1                 # ids 0 .. 4
-SEQ_LEN = 20
-
-SHIFTS = [1, 2, 3]                             # class-specific cyclic offsets
-STAY = 0.7                                     # weight on the preferred transition
-CLASS_NAMES: List[str] = [f"dialect-{s}" for s in SHIFTS]
-N_CLASSES = len(CLASS_NAMES)
+_URL = re.compile(r"https?://\S+")
+_WS = re.compile(r"\s+")
+# ag_news contains literal backslash line-break artefacts like "word \\ word".
+_BACKSLASH = re.compile(r"\s*\\+\s*")
 
 
-def encode(text: str) -> List[int]:
-    """Map a string over ALPHABET to token ids (unknown chars -> PAD)."""
-    return [CHAR_TO_ID.get(c, PAD) for c in text]
+def clean_text(text: str) -> str:
+    """Decode HTML entities, drop URLs and backslash artefacts, collapse whitespace."""
+    t = html.unescape(str(text))
+    t = _URL.sub(" ", t)
+    t = _BACKSLASH.sub(" ", t)
+    return _WS.sub(" ", t).strip()
 
 
-def decode(ids: List[int]) -> str:
-    """Map token ids back to a string (PAD -> '.')."""
-    return "".join(ID_TO_CHAR.get(int(i), ".") for i in ids)
+def normalize_for_dedup(text: str) -> str:
+    """Key used to detect duplicates: lowercase, alphanumerics only."""
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
 
 
-def _transition_matrices() -> List[np.ndarray]:
-    """One doubly-stochastic transition matrix per dialect.
+def text_sha256(text: str, salt: str = "") -> str:
+    return hashlib.sha256((salt + text).encode("utf-8")).hexdigest()
 
-    ``STAY * P_shift + (1 - STAY) * uniform`` where ``P_shift`` is a cyclic
-    permutation. Both terms are doubly stochastic, so the stationary (unigram)
-    distribution is uniform for every class; only the transitions differ.
+
+def dedup_key(text: str) -> str:
+    return text_sha256(normalize_for_dedup(text))
+
+
+def stratified_split(
+    labels: Sequence[int], fractions: Dict[str, float], seed: int
+) -> List[str]:
+    """Assign each example a split name, stratified by label, reproducibly.
+
+    Each class is shuffled with its own seeded RNG and cut at the cumulative
+    fractions, so class proportions are (almost exactly) preserved in every split.
     """
-    a = len(ALPHABET)
-    uniform = np.ones((a, a)) / a
-    mats = []
-    for shift in SHIFTS:
-        perm = np.zeros((a, a))
-        for i in range(a):
-            perm[i, (i + shift) % a] = 1.0
-        mats.append(STAY * perm + (1.0 - STAY) * uniform)
-    return mats
-
-
-_MATS = _transition_matrices()
-
-
-def _walk(rng: np.random.Generator, seq_len: int, k: int) -> np.ndarray:
-    """Sample one length-``seq_len`` walk over dialect ``k``'s Markov chain."""
-    mat = _MATS[k]
-    seq = np.empty(seq_len, dtype=np.int64)
-    cur = int(rng.integers(0, len(ALPHABET)))
-    for t in range(seq_len):
-        seq[t] = cur + 1                       # +1: id 0 is PAD
-        cur = int(rng.choice(len(ALPHABET), p=mat[cur]))
-    return seq
-
-
-def generate_corpus(n_rows: int, seq_len: int = SEQ_LEN, seed: int = 42) -> np.ndarray:
-    """Unlabelled strings from all dialects, for next-char LM pretraining."""
+    names = list(fractions)
+    if abs(sum(fractions.values()) - 1.0) > 1e-6:
+        raise ValueError("fractions must sum to 1")
+    labels = np.asarray(labels)
+    out = [""] * len(labels)
     rng = np.random.default_rng(seed)
-    seqs = np.empty((n_rows, seq_len), dtype=np.int64)
-    for i in range(n_rows):
-        seqs[i] = _walk(rng, seq_len, int(rng.integers(0, N_CLASSES)))
-    return seqs
+    for cls in sorted(set(labels.tolist())):
+        idx = np.where(labels == cls)[0]
+        rng.shuffle(idx)
+        cuts = np.cumsum([fractions[n] for n in names])[:-1]
+        bounds = (cuts * len(idx)).round().astype(int)
+        for name, part in zip(names, np.split(idx, bounds)):
+            for i in part:
+                out[int(i)] = name
+    return out
 
 
-def generate_labeled(
-    n_rows: int, seq_len: int = SEQ_LEN, seed: int = 7
-) -> Tuple[np.ndarray, List[int]]:
-    """(strings, class labels) for the downstream dialect-classification task."""
-    rng = np.random.default_rng(seed)
-    seqs = np.empty((n_rows, seq_len), dtype=np.int64)
-    labels: List[int] = []
-    for i in range(n_rows):
-        label = int(rng.integers(0, N_CLASSES))
-        seqs[i] = _walk(rng, seq_len, label)
-        labels.append(label)
-    return seqs, labels
+def check_no_leakage(texts: Sequence[str], splits: Sequence[str]) -> None:
+    """Raise if any (normalised) text appears in more than one split, or twice at all."""
+    seen: Dict[str, str] = {}
+    for t, s in zip(texts, splits):
+        k = dedup_key(t)
+        if k in seen:
+            raise AssertionError(
+                f"leakage: duplicate text in splits {seen[k]!r} and {s!r}: {t[:60]!r}"
+            )
+        seen[k] = s
 
 
-def generate_one(
-    seq_len: int = SEQ_LEN, seed: int = 0, kind: Optional[int] = None
-) -> Tuple[np.ndarray, int]:
-    """Return ``(sequence [seq_len], label)`` for one classification sample."""
-    rng = np.random.default_rng(seed)
-    label = int(rng.integers(0, N_CLASSES)) if kind is None else int(kind)
-    seq = _walk(rng, seq_len, label)
-    return seq, label
+def class_balance(labels: Sequence[int], splits: Sequence[str], class_names: Sequence[str]) -> dict:
+    out: dict = {}
+    for split in sorted(set(splits)):
+        counts = {n: 0 for n in class_names}
+        for l, s in zip(labels, splits):
+            if s == split:
+                counts[class_names[int(l)]] += 1
+        out[split] = counts
+    return out
+
+
+def length_distribution(lengths: Sequence[int]) -> dict:
+    a = np.asarray(lengths, dtype=float)
+    if a.size == 0:
+        return {}
+    q = np.percentile(a, [5, 25, 50, 75, 95])
+    return {
+        "n": int(a.size), "mean": float(a.mean()), "min": float(a.min()), "max": float(a.max()),
+        "p5": float(q[0]), "p25": float(q[1]), "p50": float(q[2]), "p75": float(q[3]), "p95": float(q[4]),
+    }
