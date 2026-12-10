@@ -1,10 +1,11 @@
 # Render.com blueprint for the FastAPI model service (Cloud #2).
-# In the Render dashboard: New -> Blueprint -> point at this repo.
-# Set SUPABASE_URL and SUPABASE_SERVICE_KEY as environment variables (secrets)
-# in the service settings after the first deploy.
+# Render dashboard: New -> Blueprint -> point at this repo.
+# After the first deploy set SUPABASE_URL, SUPABASE_SERVICE_KEY and HASH_SALT (secrets) in the service settings.
+# MEMORY NOTE: the service holds two 22M-parameter models plus torch (~450-500 MB). The free plan (512 MB)
+# may be killed for out-of-memory; if /healthz never turns "ok", move to a plan with more RAM.
 services:
   - type: web
-    name: fine-it-api
+    name: fleet-api
     runtime: python
     plan: free
     buildCommand: "pip install -r api/requirements.txt"
@@ -16,6 +17,8 @@ services:
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_SERVICE_KEY
+        sync: false
+      - key: HASH_SALT
         sync: false
       - key: ALLOWED_ORIGINS
         value: "*"

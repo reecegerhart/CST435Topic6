@@ -1,8 +1,11 @@
-# Secrets — never commit these
+# Secrets -- never commit these
 .env
 .env.*
 !.env.example
 ui/.streamlit/secrets.toml
+
+# Model weights (the deployed one lives in Supabase Storage). Logs and reports ARE committed.
+artifacts/
 
 # Python
 __pycache__/
