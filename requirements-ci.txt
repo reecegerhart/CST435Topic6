@@ -1,0 +1,11 @@
+# Enough to run the whole pytest suite WITHOUT torch / model weights (what CI installs).
+pytest==8.3.3
+httpx==0.27.2
+fastapi==0.115.0
+pydantic==2.9.2
+numpy==1.26.4
+pandas==2.2.2
+PyYAML==6.0.2
+requests==2.32.3
+supabase==2.7.4
+python-dotenv==1.0.1
