@@ -1,0 +1,4 @@
+# Offline training tier (your laptop or Colab) -- NOT deployed.
+-r ../api/requirements.txt
+datasets==2.21.0
+accelerate==0.34.2
