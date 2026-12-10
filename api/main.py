@@ -1,62 +1,54 @@
-"""FastAPI model service -- Cloud #2 (deployed on Render.com).
+"""FastAPI model service -- Cloud #2 (Render.com).
 
-Responsibilities:
-  * expose the char Transformer behind HTTP so the Streamlit UI can call it over
-    HTTPS,
-  * read dataset parameters from Supabase before training,
-  * write run rows (pretrain + finetune), model artifacts, and sequence metadata
-    (hash only) back.
+Serves the DEPLOYED fine-tuned checkpoint and the zero-shot baseline, logs every
+prediction to Supabase (hash only, never raw text), and exposes the experiment
+leaderboard from the experiment store.
 
-There is NO UI code here and NO business logic in the UI -- separation of
-concerns across the three clouds. This is "Fine-It": transfer learning with a
-causal character Transformer -- pretrain a next-char LM, fine-tune a classifier
-(vs a from-scratch baseline), and sample text from the LM.
+Endpoints: /predict /predict_zero_shot /experiments /benchmark /metrics /classes
+           /healthz /version
 """
 from __future__ import annotations
 
-import hashlib
-import json
 import os
 import subprocess
+import time
+from contextlib import asynccontextmanager
+from typing import Optional
 
-import torch
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from api import db
-from api.training import classify, finetune, generate, pretrain_lm
-from shared.data import (
-    CLASS_NAMES,
-    N_CLASSES,
-    VOCAB_SIZE,
-    decode,
-    encode,
-    generate_one,
-)
+from api.config import load_config
+from api.registry import registry
+from shared.cost import CostAssumptions, project
+from shared.data import text_sha256
+from shared.scenario import CLASS_NAMES, N_CLASSES
 from shared.schemas import (
-    ClassesResponse,
-    Dataset,
-    DatasetCreate,
-    FinetuneRequest,
-    FinetuneResponse,
-    GenerateRequest,
-    GenerateResponse,
-    Health,
-    PredictRequest,
-    PredictResponse,
-    PredictSampleRequest,
-    PretrainRequest,
-    PretrainResponse,
-    Run,
-    Version,
+    BenchmarkRequest, BenchmarkResponse, ClassesResponse, Experiment, Health,
+    MetricsResponse, ModelBench, PredictRequest, PredictResponse, Version,
 )
+
+SORTABLE = {
+    "val_macro_f1", "test_macro_f1", "val_accuracy", "test_accuracy",
+    "delta_f1", "train_seconds", "eval_latency_ms", "created_at",
+}
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if not os.environ.get("FLEET_SKIP_MODEL_LOAD"):
+        registry.ensure_loading()
+    yield
+
 
 app = FastAPI(
-    title="Fine-It API",
-    description="Pretrain/finetune char Transformer for the three-cloud stack.",
-    version="1.0.0",
+    title="FineTuneFleet API",
+    description="A fine-tuned small LLM as a service, with a zero-shot baseline and an experiment store.",
+    version="2.0.0",
+    lifespan=lifespan,
 )
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=os.environ.get("ALLOWED_ORIGINS", "*").split(","),
@@ -65,212 +57,184 @@ app.add_middleware(
 )
 
 
+# ------------------------------------------------------------------ helpers
 def _git_sha() -> str:
     if os.environ.get("RENDER_GIT_COMMIT"):
         return os.environ["RENDER_GIT_COMMIT"][:7]
     try:
-        return (
-            subprocess.check_output(["git", "rev-parse", "--short", "HEAD"])
-            .decode()
-            .strip()
-        )
+        return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"],
+                                       stderr=subprocess.DEVNULL).decode().strip()
     except Exception:
         return "unknown"
 
 
-def _project_ref() -> str | None:
+def _project_ref() -> Optional[str]:
     url = os.environ.get("SUPABASE_URL", "")
-    if url.startswith("https://"):
-        return url.split("//", 1)[1].split(".", 1)[0]
-    return None
+    return url.split("//", 1)[1].split(".", 1)[0] if url.startswith("https://") else None
 
 
-def _artifact_or_404(run_id: int) -> str:
-    model_b64 = db.get_run_artifact(run_id)
-    if model_b64 is None:
-        raise HTTPException(status_code=404, detail="run_id not found")
-    return model_b64
+def _exp(row: dict) -> Experiment:
+    """Row -> Experiment, letting model defaults fill columns that are NULL."""
+    return Experiment(**{k: row[k] for k in Experiment.model_fields if row.get(k) is not None})
 
 
-def _seq_sha256(sequence: list[int]) -> str:
-    return hashlib.sha256(json.dumps(sequence).encode()).hexdigest()
+def _hash(text: str) -> str:
+    """Salted SHA-256. Set HASH_SALT on Render so short texts cannot be dictionary-guessed."""
+    return text_sha256(text, os.environ.get("HASH_SALT", ""))
 
 
-def _dataset_or_404(dataset_id: int) -> dict:
-    dataset = db.get_dataset(dataset_id)
-    if dataset is None:
-        raise HTTPException(status_code=404, detail="dataset_id not found")
-    return dataset
+def _require_ready() -> None:
+    """503 + Retry-After while the model is loading so clients can tell 'warming' from 'down'."""
+    if not os.environ.get("FLEET_SKIP_MODEL_LOAD"):
+        registry.ensure_loading()
+    if not registry.ready:
+        state = registry.status
+        detail = {"error": "model_not_ready", "state": state, "reason": registry.error}
+        raise HTTPException(status_code=503, detail=detail, headers={"Retry-After": "10"})
 
 
-# ---------------------------------------------------------------------------
-# datasets
-# ---------------------------------------------------------------------------
-@app.post("/datasets", response_model=Dataset, tags=["datasets"])
-def create_dataset(req: DatasetCreate) -> Dataset:
-    """Register a synthetic pretraining corpus (parameters only; text from seed)."""
-    row = db.insert_dataset(
-        name=req.name,
-        n_rows=req.n_rows,
-        seq_len=req.seq_len,
-        vocab_size=VOCAB_SIZE,
-        n_classes=N_CLASSES,
-        seed=req.seed,
-    )
-    return Dataset(**{k: row[k] for k in Dataset.model_fields})
+def _serve(kind: str, req: PredictRequest) -> PredictResponse:
+    _require_ready()
+    model = registry.finetuned if kind == "fine_tuned" else registry.zero_shot
+    exp = registry.ft_experiment if kind == "fine_tuned" else registry.zs_experiment
+    review_threshold = load_config()["inference"]["review_threshold"]
 
+    t0 = time.perf_counter()
+    out = model.predict(req.text)
+    latency_ms = (time.perf_counter() - t0) * 1000.0
 
-# ---------------------------------------------------------------------------
-# pretraining  (self-supervised LM)
-# ---------------------------------------------------------------------------
-@app.post("/pretrain", response_model=PretrainResponse, tags=["training"])
-def pretrain(req: PretrainRequest) -> PretrainResponse:
-    """Pretrain the next-char LM on the corpus; persist a pretrain run + artifact."""
-    dataset = _dataset_or_404(req.dataset_id)
-    val_loss, model_b64, _hist = pretrain_lm(
-        n_rows=dataset["n_rows"],
-        seq_len=dataset["seq_len"],
-        seed=dataset["seed"],
-        lr=req.lr,
-        batch_size=req.batch_size,
-        epochs=req.epochs,
-    )
-    run = db.insert_pretrain_run(
-        dataset_id=req.dataset_id,
-        lr=req.lr,
-        batch_size=req.batch_size,
-        epochs=req.epochs,
-        val_loss=val_loss,
-        model_b64=model_b64,
-    )
-    return PretrainResponse(run_id=run["id"], val_loss=val_loss)
-
-
-# ---------------------------------------------------------------------------
-# fine-tuning  (supervised; pretrained vs scratch)
-# ---------------------------------------------------------------------------
-@app.post("/finetune", response_model=FinetuneResponse, tags=["training"])
-def finetune_endpoint(req: FinetuneRequest) -> FinetuneResponse:
-    """Fine-tune a classifier (optionally warm-started) + a from-scratch baseline."""
-    dataset = _dataset_or_404(req.dataset_id)
-    pretrain_b64 = None
-    if req.pretrain_run_id is not None:
-        pretrain_b64 = _artifact_or_404(req.pretrain_run_id)
-
-    pretrained, scratch, model_b64 = finetune(
-        n_labeled=req.n_labeled,
-        seq_len=dataset["seq_len"],
-        seed=dataset["seed"],
-        lr=req.lr,
-        batch_size=req.batch_size,
-        epochs=req.epochs,
-        test_size=req.test_size,
-        pretrain_b64=pretrain_b64,
-    )
-    run = db.insert_finetune_run(
-        dataset_id=req.dataset_id,
-        pretrain_run_id=req.pretrain_run_id,
-        lr=req.lr,
-        batch_size=req.batch_size,
-        epochs=req.epochs,
-        pretrained=pretrained,
-        scratch=scratch,
-        model_b64=model_b64,
-    )
-    return FinetuneResponse(
-        run_id=run["id"],
-        pretrained=pretrained,
-        scratch=scratch,
-    )
-
-
-@app.get("/runs/{run_id}", response_model=Run, tags=["training"])
-def get_run(run_id: int) -> Run:
-    row = db.get_run(run_id)
-    if row is None:
-        raise HTTPException(status_code=404, detail="run_id not found")
-    return Run(**{k: row.get(k) for k in Run.model_fields})
-
-
-@app.get("/runs", response_model=list[Run], tags=["training"])
-def list_runs() -> list[Run]:
-    rows = db.latest_runs(limit=50)
-    return [Run(**{k: r.get(k) for k in Run.model_fields}) for r in rows]
-
-
-# ---------------------------------------------------------------------------
-# generation  (temperature sampling from the LM)
-# ---------------------------------------------------------------------------
-@app.post("/generate", response_model=GenerateResponse, tags=["generation"])
-def generate_endpoint(req: GenerateRequest) -> GenerateResponse:
-    """Sample characters from a pretrain run's LM head with temperature."""
-    model_b64 = _artifact_or_404(req.run_id)
-    prompt_ids = [t for t in encode(req.prompt) if t != 0]
-    if not prompt_ids:
-        raise HTTPException(status_code=422, detail="prompt has no known characters")
-    new_ids = generate(
-        model_b64, prompt_ids, req.length, req.temperature, req.seed
-    )
-    return GenerateResponse(
-        prompt=req.prompt,
-        generated=decode(new_ids),
-        text=decode(prompt_ids + new_ids),
-    )
-
-
-# ---------------------------------------------------------------------------
-# prediction  (classify a string's dialect)
-# ---------------------------------------------------------------------------
-def _predict_sequence(
-    run_id: int, sequence: list[int], true_class: str | None
-) -> PredictResponse:
-    model_b64 = _artifact_or_404(run_id)
-    result = classify(model_b64, sequence)
-    sha256 = _seq_sha256(sequence)
-    db.insert_sequence_metadata(
-        run_id=run_id,
-        sha256=sha256,
-        length=len(sequence),
-        label=result["label"],
-        class_name=result["class_name"],
-        confidence=result["confidence"],
-    )
+    sha = _hash(req.text)
+    needs_review = out["confidence"] < review_threshold
+    prediction_id, logged, warning = None, False, None
+    if exp is None:
+        warning = f"No {kind} row in experiments; prediction could not be linked or logged."
+    else:
+        try:
+            row = db.insert_prediction({
+                "experiment_id": exp["id"], "model_kind": kind, "source": req.source,
+                "text_sha256": sha, "text_len": len(req.text),
+                "predicted_label": out["label"], "class_name": out["class_name"],
+                "confidence": out["confidence"], "needs_review": needs_review,
+                "latency_ms": latency_ms,
+            })
+            prediction_id, logged = row.get("id"), True
+        except Exception as e:  # noqa: BLE001 - fail open but say so
+            warning = f"Prediction served but NOT logged (data layer unavailable: {type(e).__name__})."
     return PredictResponse(
-        run_id=run_id,
-        sequence=sequence,
-        sequence_sha256=sha256,
-        true_class=true_class,
-        **result,
+        prediction_id=prediction_id,
+        experiment_id=exp["id"] if exp else None,
+        experiment_name=exp["name"] if exp else None,
+        model_kind=kind, needs_review=needs_review, latency_ms=latency_ms,
+        text_sha256=sha, logged=logged, warning=warning, **out,
     )
 
 
+# ---------------------------------------------------------------- prediction
 @app.post("/predict", response_model=PredictResponse, tags=["prediction"])
 def predict(req: PredictRequest) -> PredictResponse:
-    """Classify a character sequence's dialect. Only the hash + length are logged."""
-    if any(t < 0 or t >= VOCAB_SIZE for t in req.sequence):
-        raise HTTPException(
-            status_code=422, detail=f"character ids must be in [0, {VOCAB_SIZE})"
+    """Classify with the DEPLOYED fine-tuned checkpoint. Logs hash + output, never the text."""
+    return _serve("fine_tuned", req)
+
+
+@app.post("/predict_zero_shot", response_model=PredictResponse, tags=["prediction"])
+def predict_zero_shot(req: PredictRequest) -> PredictResponse:
+    """Zero-shot baseline for the SAME input /predict serves."""
+    return _serve("zero_shot", req)
+
+
+# --------------------------------------------------------------- leaderboard
+@app.get("/experiments", response_model=list[Experiment], tags=["experiments"])
+def experiments(sort_by: str = "val_macro_f1", descending: bool = True) -> list[Experiment]:
+    """The experiment leaderboard, read from the experiment store."""
+    if sort_by not in SORTABLE:
+        raise HTTPException(422, f"sort_by must be one of {sorted(SORTABLE)}")
+    try:
+        rows = db.list_experiments()
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(503, f"experiment store unavailable: {type(e).__name__}")
+    present = [r for r in rows if r.get(sort_by) is not None]
+    absent = [r for r in rows if r.get(sort_by) is None]
+    present.sort(key=lambda r: r[sort_by], reverse=descending)
+    return [_exp(r) for r in present + absent]
+
+
+# --------------------------------------------------------- cost & latency
+@app.post("/benchmark", response_model=BenchmarkResponse, tags=["experiments"])
+def benchmark(req: BenchmarkRequest) -> BenchmarkResponse:
+    """Run a FIXED batch (first n test documents) through both models; report server-side latency."""
+    import numpy as np
+
+    _require_ready()
+    cfg = load_config()
+    try:
+        docs = db.fetch_documents(split="test", limit=min(req.n, cfg["benchmark"]["max_n"]))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(503, f"data layer unavailable: {type(e).__name__}")
+    if not docs:
+        raise HTTPException(404, "no test documents in the data layer; run training/prepare_data.py")
+
+    thr = cfg["inference"]["review_threshold"]
+    benches, log_rows = {}, []
+    for kind, model, exp in (
+        ("fine_tuned", registry.finetuned, registry.ft_experiment),
+        ("zero_shot", registry.zero_shot, registry.zs_experiment),
+    ):
+        lats, correct = [], 0
+        for d in docs:
+            t0 = time.perf_counter()
+            out = model.predict(d["text"])
+            lat = (time.perf_counter() - t0) * 1000.0
+            lats.append(lat)
+            correct += int(out["label"] == d["label"])
+            if exp is not None:
+                log_rows.append({
+                    "experiment_id": exp["id"], "model_kind": kind, "source": "benchmark",
+                    "text_sha256": _hash(d["text"]), "text_len": len(d["text"]),
+                    "predicted_label": out["label"], "class_name": out["class_name"],
+                    "confidence": out["confidence"], "needs_review": out["confidence"] < thr,
+                    "latency_ms": lat,
+                })
+        benches[kind] = ModelBench(
+            model_kind=kind, experiment_id=exp["id"] if exp else None, n=len(docs),
+            total_ms=float(sum(lats)), mean_ms=float(np.mean(lats)),
+            p50_ms=float(np.percentile(lats, 50)), p95_ms=float(np.percentile(lats, 95)),
+            accuracy=correct / len(docs),
         )
-    return _predict_sequence(req.run_id, req.sequence, true_class=None)
+    try:
+        db.insert_predictions(log_rows)
+        logged = True
+    except Exception:  # noqa: BLE001
+        logged = False
 
-
-@app.post("/predict_sample", response_model=PredictResponse, tags=["prediction"])
-def predict_sample(req: PredictSampleRequest) -> PredictResponse:
-    """Generate a synthetic string, classify its dialect, and log the hash."""
-    kind = (
-        req.true_class
-        if (req.true_class is None or req.true_class < N_CLASSES)
-        else None
+    avg_chars = float(np.mean([len(d["text"]) for d in docs]))
+    assumptions = CostAssumptions(**cfg["cost"])
+    scen = cfg["scenario"]
+    return BenchmarkResponse(
+        n=len(docs), avg_chars=avg_chars, fine_tuned=benches["fine_tuned"], zero_shot=benches["zero_shot"],
+        assumptions=assumptions.as_dict(), scenario=scen,
+        costs=project(scen["volume_per_day"], avg_chars, benches["fine_tuned"].mean_ms, assumptions),
+        logged=logged,
     )
-    seq, label = generate_one(seed=req.seed, kind=kind)
-    return _predict_sequence(
-        req.run_id, [int(t) for t in seq], true_class=CLASS_NAMES[label]
-    )
 
 
-# ---------------------------------------------------------------------------
-# meta / ops
-# ---------------------------------------------------------------------------
+@app.get("/metrics", response_model=MetricsResponse, tags=["ops"])
+def metrics() -> MetricsResponse:
+    """Headline metrics of the deployed model + live counters from the predictions table."""
+    dep, zs = registry.ft_experiment, registry.zs_experiment
+    counts, lats = {}, {}
+    try:
+        if dep is None:
+            dep = db.get_deployed_experiment()
+            zs = db.get_zero_shot_experiment(dep["base_model"]) if dep else None
+        for kind, s in db.prediction_summary().items():
+            counts[kind], lats[kind] = s["n"], s["mean_latency_ms"]
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(503, f"data layer unavailable: {type(e).__name__}")
+    return MetricsResponse(deployed=_exp(dep) if dep else None, zero_shot=_exp(zs) if zs else None,
+                           predictions_logged=counts, mean_logged_latency_ms=lats)
+
+
+# ------------------------------------------------------------------- meta/ops
 @app.get("/classes", response_model=ClassesResponse, tags=["meta"])
 def classes() -> ClassesResponse:
     return ClassesResponse(classes=CLASS_NAMES, n_classes=N_CLASSES)
@@ -278,16 +242,27 @@ def classes() -> ClassesResponse:
 
 @app.get("/healthz", response_model=Health, tags=["ops"])
 def healthz() -> Health:
+    """Liveness. 'warming' = process is up but the model is still loading (cold start)."""
+    if not os.environ.get("FLEET_SKIP_MODEL_LOAD"):
+        registry.ensure_loading()
     supabase_ok = db.ping()
-    model_ok = torch.tensor([1.0]).sum().item() == 1.0
-    status = "ok" if (supabase_ok and model_ok) else "degraded"
-    return Health(status=status, model_loader=model_ok, supabase=supabase_ok)
+    if registry.ready and supabase_ok:
+        return Health(status="ok", model_loaded=True, supabase=True)
+    if registry.status in ("loading", "not_loaded"):
+        return Health(status="warming", model_loaded=False, supabase=supabase_ok,
+                      detail="Model is loading (cold start).")
+    return Health(status="degraded", model_loaded=registry.ready, supabase=supabase_ok,
+                  detail=registry.error or ("Supabase unreachable" if not supabase_ok else None))
 
 
 @app.get("/version", response_model=Version, tags=["ops"])
 def version() -> Version:
-    return Version(
-        git_sha=_git_sha(),
-        torch_version=torch.__version__,
-        supabase_project_ref=_project_ref(),
-    )
+    try:
+        import torch
+        tv: Optional[str] = torch.__version__
+    except Exception:
+        tv = None
+    dep = registry.ft_experiment
+    return Version(git_sha=_git_sha(), torch_version=tv, supabase_project_ref=_project_ref(),
+                   deployed_experiment_id=dep["id"] if dep else None,
+                   deployed_experiment_name=dep["name"] if dep else None)
